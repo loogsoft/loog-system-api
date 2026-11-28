@@ -52,8 +52,11 @@ export class ProductVariationEntity {
   @Column({ nullable: true })
   size?: string;
 
-  @Column({ nullable: true })
-  imageUrl?: string;
+  @Column({ type: 'varchar', nullable: true })
+  imageUrl?: string | null;
+
+  @Column({ type: 'varchar', nullable: true })
+  imagePublicId?: string | null;
 
   @ManyToOne(() => ProductEntity, (product) => product.variations, {
     onDelete: 'CASCADE',

@@ -1,4 +1,10 @@
-import { HttpException, Injectable, InternalServerErrorException, Logger, NotFoundException } from '@nestjs/common';
+import {
+  HttpException,
+  Injectable,
+  InternalServerErrorException,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
 import { Repository } from 'typeorm';
 import { InjectRepository } from '@nestjs/typeorm';
 import { ProductEntity } from 'src/entities/product.entity';
@@ -26,7 +32,7 @@ export class ProductsService {
     private readonly variationRepo: Repository<ProductVariationEntity>,
 
     private readonly imageService: ImageService,
-  ) { }
+  ) {}
 
   async create(
     dto: ProductRequestDto,
@@ -65,11 +71,13 @@ export class ProductsService {
         variationEntities = await Promise.all(
           variations.map(async (v, index) => {
             let imageUrl = v.imageUrl;
+            let imagePublicId: string | undefined;
             const variationFile = variationFilesMap?.get(index);
             if (variationFile) {
               const result =
                 await this.imageService.uploadToCloudinary(variationFile);
               imageUrl = result.secure_url;
+              imagePublicId = result.public_id;
             }
             return Object.assign(new ProductVariationEntity(), {
               name: `${v.color} ${v.size}`,
@@ -80,6 +88,7 @@ export class ProductsService {
               color: v.color,
               size: v.size,
               imageUrl,
+              imagePublicId,
               isActive: v.isActive ?? true,
               activeLowStock: v.activeLowStock,
               lowStock: v.activeLowStock ? Math.max(1, v.lowStock ?? 5) : 0,
@@ -160,6 +169,7 @@ export class ProductsService {
     variationFilesMap?: Map<number, Express.Multer.File>,
   ) {
     const product = await this.findOne(id, companyId);
+    const replacedImagePublicIds = new Set<string>();
     const switchesToVariations = Boolean(dto.variations?.length);
 
     if (switchesToVariations) {
@@ -225,40 +235,30 @@ export class ProductsService {
     if (variationDtos !== undefined) {
       const existingVariations = product.variations ?? [];
 
-      const newKeys = new Set(variationDtos.map((v) => `${v.color}|${v.size}`));
-      const variationsToDelete = existingVariations.filter(
-        (v) => !newKeys.has(`${v.color}|${v.size}`),
-      );
-
-      if (variationsToDelete.length > 0) {
-        for (const variation of variationsToDelete) {
-          const movementCount = await this.variationRepo.manager
-            .createQueryBuilder()
-            .select('COUNT(*)', 'count')
-            .from('stock_movements', 'sm')
-            .where('sm."variationId" = :id', { id: variation.id })
-            .andWhere('sm."companyId" = :companyId', { companyId })
-            .getRawOne<{ count: string }>();
-
-          if (Number(movementCount?.count) > 0) {
-            await this.variationRepo.update(variation.id, { isActive: false });
-          } else {
-            await this.variationRepo.remove(variation);
-          }
-        }
-      }
-
       const variationEntities = await Promise.all(
         variationDtos.map(async (v, index) => {
           const existing = existingVariations.find(
             (e) => e.color === v.color && e.size === v.size,
           );
-          let imageUrl = v.imageUrl;
+          let imageUrl = v.imageUrl ?? existing?.imageUrl;
+          const existingImage = existingVariations.find(
+            (variation) => imageUrl && variation.imageUrl === imageUrl,
+          );
+          let imagePublicId = existingImage?.imagePublicId ?? null;
+
           const variationFile = variationFilesMap?.get(index);
           if (variationFile) {
             const result =
               await this.imageService.uploadToCloudinary(variationFile);
             imageUrl = result.secure_url;
+            imagePublicId = result.public_id;
+          }
+
+          if (
+            existing?.imagePublicId &&
+            existing.imagePublicId !== imagePublicId
+          ) {
+            replacedImagePublicIds.add(existing.imagePublicId);
           }
           return Object.assign(new ProductVariationEntity(), {
             ...(existing && { id: existing.id }),
@@ -269,13 +269,52 @@ export class ProductsService {
             stock: v.stock,
             color: v.color,
             size: v.size,
-            imageUrl: imageUrl ?? existing?.imageUrl,
+            imageUrl,
+            imagePublicId,
             isActive: v.isActive ?? true,
             activeLowStock: v.activeLowStock,
             lowStock: v.activeLowStock ? Math.max(1, v.lowStock ?? 5) : 0,
           });
         }),
       );
+
+      const keptImagePublicIds = new Set(
+        variationEntities.map((variation) => variation.imagePublicId),
+      );
+      const newKeys = new Set(variationDtos.map((v) => `${v.color}|${v.size}`));
+      const variationsToDelete = existingVariations.filter(
+        (v) => !newKeys.has(`${v.color}|${v.size}`),
+      );
+
+      for (const variation of variationsToDelete) {
+        const movementCount = await this.variationRepo.manager
+          .createQueryBuilder()
+          .select('COUNT(*)', 'count')
+          .from('stock_movements', 'sm')
+          .where('sm."variationId" = :id', { id: variation.id })
+          .andWhere('sm."companyId" = :companyId', { companyId })
+          .getRawOne<{ count: string }>();
+
+        if (
+          variation.imagePublicId &&
+          !keptImagePublicIds.has(variation.imagePublicId)
+        ) {
+          await this.imageService.deleteImageByPublicId(
+            variation.imagePublicId,
+          );
+        }
+
+        if (Number(movementCount?.count) > 0) {
+          await this.variationRepo.update(variation.id, {
+            isActive: false,
+            imageUrl: null,
+            imagePublicId: null,
+          });
+        } else {
+          await this.variationRepo.remove(variation);
+        }
+      }
+
       product.variations = variationEntities;
 
       if (variationDtos.length > 0) {
@@ -289,9 +328,19 @@ export class ProductsService {
       }
     }
 
-    return await this.repo.save(product);
+    const savedProduct = await this.repo.save(product);
+
+    // A foto anterior só é removida após salvar a nova referência no banco.
+    for (const publicId of replacedImagePublicIds) {
+      if (savedProduct.variations.some((v) => v.imagePublicId === publicId)) {
+        continue;
+      }
+      await this.imageService.deleteImageByPublicId(publicId);
+    }
+
+    return savedProduct;
   }
-  
+
   async remove(id: string, companyId: string) {
     try {
       const product = await this.findOne(id, companyId);
@@ -306,6 +355,16 @@ export class ProductsService {
         await this.imageService.deleteImages(imgsIds, companyId);
       }
 
+      const variationImagePublicIds = new Set(
+        (product.variations ?? [])
+          .map((variation) => variation.imagePublicId)
+          .filter((publicId): publicId is string => Boolean(publicId)),
+      );
+
+      for (const publicId of variationImagePublicIds) {
+        await this.imageService.deleteImageByPublicId(publicId);
+      }
+
       await this.repo.remove(product);
 
       return {
@@ -318,9 +377,7 @@ export class ProductsService {
 
       console.error('Erro ao deletar produto:', error);
 
-      throw new InternalServerErrorException(
-        'Erro interno ao deletar produto',
-      );
+      throw new InternalServerErrorException('Erro interno ao deletar produto');
     }
   }
 

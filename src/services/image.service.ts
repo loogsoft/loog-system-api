@@ -1,4 +1,8 @@
-import { Injectable } from '@nestjs/common';
+import {
+  Injectable,
+  InternalServerErrorException,
+  Logger,
+} from '@nestjs/common';
 import type { UploadApiErrorResponse, UploadApiResponse } from 'cloudinary';
 import { ImageEntity } from 'src/entities/image.entity';
 import { In, Repository } from 'typeorm';
@@ -7,6 +11,7 @@ import { configureCloudinary } from 'src/config/cloudinary.config';
 
 @Injectable()
 export class ImageService {
+  private readonly logger = new Logger(ImageService.name);
   private readonly cloudinary = configureCloudinary();
 
   constructor(
@@ -64,8 +69,36 @@ export class ImageService {
     });
 
     for (const image of images) {
-      await this.cloudinary.uploader.destroy(image.publicId);
+      await this.deleteImageByPublicId(image.publicId);
       await this.repo.remove(image);
+    }
+  }
+
+  async deleteImageByPublicId(publicId: string): Promise<void> {
+    try {
+      const response: unknown = await this.cloudinary.uploader.destroy(
+        publicId,
+        {
+          invalidate: true,
+        },
+      );
+
+      if (
+        typeof response !== 'object' ||
+        response === null ||
+        !('result' in response) ||
+        (response.result !== 'ok' && response.result !== 'not found')
+      ) {
+        throw new InternalServerErrorException(
+          'Não foi possível excluir a imagem no Cloudinary.',
+        );
+      }
+    } catch (error) {
+      this.logger.error(
+        `Erro ao excluir imagem do Cloudinary: ${publicId}`,
+        error instanceof Error ? error.stack : undefined,
+      );
+      throw error;
     }
   }
 
